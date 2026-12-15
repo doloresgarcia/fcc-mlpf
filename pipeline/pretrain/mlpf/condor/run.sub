@@ -1,0 +1,22 @@
+# HTCondor submission of condor/job.sh, one job per file list of queue.txt (make_queue.sh).
+#   condor_submit run.sub
+# Set the four paths below. Memory: 8 GB was enough for Z->uds up to 240 GeV with 20 files per job; at 365 GeV
+# single files can need much more (one 20-file list needed 64 GB), so use smaller lists or more memory there.
+REPO     = /path/to/fcc-mlpf
+T_CKPT   = /path/to/t_checkpoint.pt
+OUTROOT  = /eos/path/to/output
+WORK     = $(REPO)/pipeline/pretrain/mlpf/condor
+
+universe       = vanilla
+executable     = $(WORK)/job.sh
+arguments      = $(list) $(sample)
+environment    = "REPO=$(REPO) T_CKPT=$(T_CKPT) OUTROOT=$(OUTROOT) T_NAME=t NIGHTLY=2026-10-04 THREADS=4"
+output         = $(WORK)/logs/$(sample)_$(tag).out
+error          = $(WORK)/logs/$(sample)_$(tag).err
+log            = $(WORK)/logs/condor.log
+request_cpus   = 4
+request_memory = 8 GB
++JobFlavour    = "workday"
+should_transfer_files = NO
+max_retries    = 2
+queue list, sample, tag from $(WORK)/queue.txt

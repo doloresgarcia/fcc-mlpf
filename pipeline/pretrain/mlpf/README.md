@@ -18,6 +18,13 @@ not part of this first version, which reconstructs the particles as clusters of 
 | `train.py` | training, on one GPU or several (torchrun), with a held-out loss per epoch |
 | `metrics.py` | the HitPF evaluation definitions: one-to-one IoU matching of particles to truth objects, efficiency, fake rate, HitPF's figure binning |
 | `run_pf.sh` | the whole chain for one sample: [T] tracks and Genfit fit, cache, training |
+| `predict.py` | readout of a checkpoint on the held-out events: per-event particle labels, and the HitPF efficiency/fake records |
+| `bad_tracks.py` | the track-cluster E/p check on the labels (mlpf `remove_bad_tracks_from_cluster`) |
+| `export_clusters.py` | the per-cluster inputs of the energy correction, and the generator and Pandora references |
+| `energy_correction.py` | energy and particle type of the clusters with the mlpf energy-correction and PID heads (needs mlpf) |
+| `event_energy.py` | the event-level metric: event energy and mass, sigma68/median, per sample and versus sqrt(s) |
+| `run_particles.sh` | the chain from a checkpoint to particles and the event metric, for one sample |
+| `condor/` | HTCondor driver of `run_pf.sh -S chain,cache` (tracks and shards on lxbatch) |
 | `mask3d/` | the model components, ported from mlpf (see Provenance) |
 | `_smoke_model.py` | a forward and backward pass on synthetic input, without data |
 
@@ -170,6 +177,58 @@ held-out events (`--max-test-events`, default 200). `last.pt` and `ep_<NNN>.pt` 
 its configuration, the optimizer and the scheduler. `model.load_checkpoint` restores a model,
 and `model.assign` reads out the particles of a batch: every node goes to its most probable
 active query (objectness above 0.5) if its mask probability exceeds 0.5 (0.1 for tracks).
+
+## Running on HTCondor
+
+`condor/` runs the CPU stages (`run_pf.sh -S chain,cache`) as one HTCondor job per list of source
+files, inside the Key4hep nightly, and copies the shards, track tables and step-A labels to
+`OUTROOT/<sample>/{cache,tracks,labels}`. `make_queue.sh` splits the source lists into job
+lists and, with `-o OUTROOT`, leaves out the files whose shard already exists (both the `.ptz`
+and the `.json`, non-empty), so that a resubmission covers only what is missing or broken.
+
+```bash
+cd condor
+./make_queue.sh -n 20 -o /eos/.../hitpf zuds91=lists/zuds91.txt zuds240=lists/zuds240.txt
+condor_submit run.sub              # after setting REPO, T_CKPT and OUTROOT in run.sub
+```
+
+The Genfit fit dominates: about ten minutes per file of 100 Z→uds events. Memory grows with the
+event size; 8 GB is enough for Z→uds up to 240 GeV, while single files at 365 GeV have needed up
+to 64 GB. The REC files must contain the tracker hits (step A reads them): slimmed productions
+that keep only the calorimeter hits and the reconstructed tracks cannot be run through [T].
+
+## From clusters to particles
+
+The model returns clusters of hits and tracks. Turning them into particles takes three steps,
+in `run_particles.sh`:
+
+1. **E/p check** (`bad_tracks.py`). A track whose cluster's calorimeter energy disagrees with
+   its momentum, |E_calo − p|/p > 2/√p, in a cluster without muon hits, is taken out of the
+   cluster; the cluster becomes neutral. Without it, a track attached to a small fragment of its
+   shower is counted together with the rest of the shower, reconstructed as a neutral particle,
+   and the energy is counted twice. On Z→uds 2T this concerns about 0.2 tracks per event at
+   91 GeV and 1.2 at 365 GeV, and it is what made the event-energy resolution of a model rise
+   with √s in an evaluation without the check (2026-12-15).
+2. **Energy and particle type** (`export_clusters.py`, `energy_correction.py`). The mlpf
+   energy-correction and PID heads (GATr) run on every cluster: a cluster with a track takes the
+   momentum of its lowest-χ²/ndf track, a neutral cluster the corrected energy, and every
+   particle gets one of five types and a direction. These heads are mlpf code: set `MLPF_REPO`
+   to an mlpf checkout and run `energy_correction.py` in its environment (`EC_PYTHON` in
+   `run_particles.sh`, e.g. the `dologarcia/gatr:v9` container). The checkpoint must match the
+   detector: the heads trained on CLD_o2_v05 under-correct neutral hadrons by about 15% on
+   CLD_o2_v08, where Birks' law is applied in the HCal scintillator.
+3. **Event metric** (`event_energy.py`). The energy and mass of the sum of the particles, plus
+   the fitted tracks without a calorimeter state as pions, for the model, the true clustering
+   through the same energy correction, Pandora and the generator, on the same events. The
+   resolution is σ68/median with σ68 = (q84 − q16)/2, on the absolute energy or mass; `scan`
+   combines samples into the resolution versus √s.
+
+```bash
+export MLPF_REPO=<mlpf checkout> EC_PYTHON="singularity exec --nv -B /eos gatr_v9.sif env PYTHONPATH=$MLPF_REPO python"
+run_particles.sh -c runs/pf/ep_009.pt -s lists/zuds91.txt -k hitpf/zuds91/cache -t hitpf/zuds91/tracks \
+    -e <energy-correction checkpoint> -n zuds91 -E 91.2 -o out/ep009 -g 2
+python event_energy.py scan out/ep009/*_event_energy.npz --plot plots/event_energy_vs_sqrts
+```
 
 ## Status
 
