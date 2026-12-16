@@ -32,8 +32,10 @@ else [ -f "$LAB" ] || { log "E/p check"; $PY "$HERE/bad_tracks.py" --labels "${P
 fi
 log "export clusters"; $PY "$HERE/export_clusters.py" --labels "$LAB" --sources "$SOURCES" --shard-cache "$CACHE" --outdir "${P}_clusters" "${TRK[@]}"
 log "energy correction ($GPUS shard(s))"
+# one shard per GPU, taken from the GPUs this job was given (CUDA_VISIBLE_DEVICES, e.g. set by a scheduler)
+IFS=, read -r -a VISIBLE <<< "${CUDA_VISIBLE_DEVICES:-$(seq -s, 0 $((GPUS - 1)))}"
 for ((i = 0; i < GPUS; i++)); do
-  CUDA_VISIBLE_DEVICES=$i MLPF_REPO=$MLPF_REPO $ECPY "$HERE/energy_correction.py" "${P}_clusters" "${P}_ec" \
+  CUDA_VISIBLE_DEVICES=${VISIBLE[$((i % ${#VISIBLE[@]}))]} MLPF_REPO=$MLPF_REPO $ECPY "$HERE/energy_correction.py" "${P}_clusters" "${P}_ec" \
     --ckpt "$EC_CKPT" --shard "$i/$GPUS" > "${P}_ec_$i.log" 2>&1 &
 done
 wait
