@@ -21,11 +21,15 @@ Two attention modes:
    the middle of the sequence, giving cross-boundary attention every two
    layers without needing per-layer cyclic padding.
 
-   `window_circular=True`: per-layer cyclic padding. Before every attention
-   call each event gets copies of its last / first W//2 tokens at its two
-   ends, so the window is circular in phi-rank in every layer (no boundary
-   left). Events with fewer than W + 1 hits are not padded and behave as
-   without the option.
+   `window_circular=True`: the window is circular in phi-rank in every layer,
+   as the wrapped sliding-window mask of reconstruct-anything: a hit attends
+   to the hits of its event within W//2 ranks around the ring. It runs as a
+   flash form: events with more than W hits get cyclic padding (copies of their
+   last / first W//2 hits at the two ends, mlpf PR #9), events with at most W
+   hits get full attention, which is what the circular window is at that size.
+   Exact at every event size; checked against the flex-attention form of the
+   mask (attention.FlashVarlenSelfAttention.forward_flex). No boundary is left,
+   and the roll of `window_wrap` is not applied.
 """
 import torch
 import torch.nn as nn
@@ -66,49 +70,42 @@ def _roll_perm_per_event(seq_lens, shift, device):
     return torch.cat(parts)
 
 
-def _circular_pad_index(seq_lens, half, device):
-    """Index tensors that pad every (phi-sorted) event cyclically.
+def _circular_ctx(seq_lens, half, device):
+    """Index tensors of the circular phi window over a stream of phi-sorted events, in flash form.
 
-    An event of length L >= 2 * half + 1 becomes
-        [ last `half` tokens | all L tokens | first `half` tokens ]
-    so the (half, half) sliding window around a real token reaches across
-    the phi = +-pi boundary. Shorter events are left unpadded: with fewer
-    than 2 * half + 1 tokens the padded window would contain the same
-    neighbour twice.
-
-    Returns
-      pad_idx    (N_pad,) long  : x_pad = x[pad_idx] builds the padded stream
-      keep_idx   (N,)     long  : out = out_pad[keep_idx] keeps the real tokens
-      cu_seqlens (B + 1,) int32 : event boundaries in the padded stream
-      max_seqlen int            : longest padded event
-    """
-    pad_parts, keep_parts, pad_lens = [], [], []
-    offset = 0       # start of the event in the real stream
-    offset_pad = 0   # start of the event in the padded stream
+    The circular window of reconstruct-anything (a node attends to the nodes of its event within
+    `half` ranks around the ring) is, for an event of L nodes:
+      L >= 2 * half + 1: the plain (half, half) window over the event padded cyclically,
+                         [last `half` nodes | event | first `half` nodes] (mlpf PR #9);
+      L <= 2 * half:     attention over the whole event (every ring distance is <= half), done
+                         without the window; padding would put some nodes twice in one window.
+    Returns (big, small): big = (pad_idx, keep_pos, cu_seqlens, max_seqlen) for the padded events,
+    where out[keep_pos] = attn(x[pad_idx])[real tokens], and small = (idx, cu_seqlens, max_seqlen)
+    for the others; either is None when empty."""
+    pad_parts, keep_out, keep_src, pad_lens = [], [], [], []
+    small_idx, small_lens = [], []
+    offset = offset_pad = 0
     for L in seq_lens:
         L = int(L)
-        # Pad only events that are long enough for a full circular window.
-        h = half if L >= 2 * half + 1 else 0
         ar = torch.arange(L, device=device, dtype=torch.long)
-        # The padding is built here: copies of the last h tokens go in front,
-        # copies of the first h tokens go at the back. The event is sorted by
-        # phi, so these are its neighbours across the phi = +-pi boundary.
-        local = torch.cat([ar[L - h:], ar, ar[:h]]) if h else ar
-        pad_parts.append(local + offset)
-        # Where each real token sits in the padded event (after the h front
-        # copies); used to drop the outputs of the copies again.
-        keep_parts.append(ar + offset_pad + h)
-        pad_lens.append(L + 2 * h)
+        if L >= 2 * half + 1:
+            pad_parts.append(torch.cat([ar[L - half:], ar, ar[:half]]) + offset)
+            keep_src.append(ar + offset_pad + half)          # real tokens in the padded stream
+            keep_out.append(ar + offset)                     # their positions in the event stream
+            pad_lens.append(L + 2 * half)
+            offset_pad += L + 2 * half
+        elif L:
+            small_idx.append(ar + offset)
+            small_lens.append(L)
         offset += L
-        offset_pad += L + 2 * h
-    # Event boundaries of the padded (longer) events, as flash-attn wants them.
-    cu_seqlens = torch.zeros(len(pad_lens) + 1, device=device, dtype=torch.int32)
-    if pad_lens:
-        cu_seqlens[1:] = torch.tensor(pad_lens, device=device, dtype=torch.int32).cumsum(0)
-        pad_idx, keep_idx = torch.cat(pad_parts), torch.cat(keep_parts)
-    else:
-        pad_idx = keep_idx = torch.zeros(0, dtype=torch.long, device=device)
-    return pad_idx, keep_idx, cu_seqlens, max(pad_lens, default=0)
+
+    def cu(lens):
+        c = torch.zeros(len(lens) + 1, device=device, dtype=torch.int32)
+        c[1:] = torch.tensor(lens, device=device, dtype=torch.int32).cumsum(0)
+        return c
+    big = (torch.cat(pad_parts), torch.cat(keep_out), torch.cat(keep_src), cu(pad_lens), max(pad_lens)) if pad_lens else None
+    small = (torch.cat(small_idx), cu(small_lens), max(small_lens)) if small_lens else None
+    return big, small
 
 
 class EncoderLayer(nn.Module):
@@ -147,20 +144,27 @@ class EncoderLayer(nn.Module):
         self.ffn = FFN(dim, mult=ffn_mult, dropout=dropout)
 
     def forward(self, x_flat, attn_ctx):
-        """`attn_ctx` is the BlockDiagonalMask (full path) OR the tuple
-        `(cu_seqlens, max_seqlen)` (windowed path), with `pad_idx, keep_idx`
-        appended when the encoder runs with `window_circular=True`."""
+        """`attn_ctx` is the BlockDiagonalMask (full path), the tuple
+        `(cu_seqlens, max_seqlen)` (windowed path), or `("circular", (big, small))`
+        (circular window, `window_circular=True`, see `_circular_ctx`)."""
         normed = self.norm1(x_flat)
         if self.window_size:
-            cu_seqlens, max_seqlen, *pad = attn_ctx
-            if pad:
-                # window_circular: `normed[pad_idx]` adds the cyclic copies
-                # (with this layer's features), the attention runs on the
-                # padded stream, `[keep_idx]` drops the outputs of the copies.
-                pad_idx, keep_idx = pad
-                x_flat = x_flat + self.attn(
-                    normed[pad_idx], cu_seqlens, max_seqlen)[keep_idx]
+            if attn_ctx[0] == "circular":
+                # window_circular: padded large events + full attention for small ones (_circular_ctx)
+                big, small = attn_ctx[1]
+                parts = []
+                if big is not None:
+                    pad_idx, keep_out, keep_src, cu_pad, max_pad = big
+                    parts.append((keep_out, self.attn(normed[pad_idx], cu_pad, max_pad)[keep_src]))
+                if small is not None:
+                    idx, cu_s, max_s = small
+                    parts.append((idx, self.attn(normed[idx], cu_s, max_s, full=True)))
+                out = parts[0][1].new_empty(x_flat.shape)      # dtype of the attention (autocast)
+                for pos, val in parts:
+                    out[pos] = val
+                x_flat = x_flat + out
             else:
+                cu_seqlens, max_seqlen = attn_ctx
                 x_flat = x_flat + self.attn(normed, cu_seqlens, max_seqlen)
         else:
             x_flat = x_flat + self.attn(normed, attn_ctx)
@@ -179,10 +183,11 @@ class Encoder(nn.Module):
         super().__init__()
         self.window_size = int(window_size) if window_size else None
         self.window_wrap = bool(window_wrap)
-        # window_circular: pad each event cyclically before every windowed
-        # attention call, so hits at phi ~ +pi and phi ~ -pi attend to each
-        # other in every layer. Off by default (output unchanged when off);
-        # only used when window_size is set. No new weights.
+        # window_circular: circular phi window in every layer (flex-attention
+        # mask, see attention.circular_window_block_mask), so hits at phi ~ +pi
+        # and phi ~ -pi attend to each other at any event size. Off by default
+        # (output unchanged when off); only used when window_size is set. No
+        # new weights; needs torch >= 2.5 (flex attention).
         self.window_circular = bool(window_circular)
         self.layers = nn.ModuleList(
             [EncoderLayer(dim, num_heads, ffn_mult, dropout,
@@ -231,23 +236,18 @@ class Encoder(nn.Module):
         max_seqlen = int(seq_lens_t.max().item()) if seq_lens_t.numel() else 0
         attn_ctx = (cu_seqlens, max_seqlen)
         if self.window_circular:
-            # Cyclic padding: build the index tensors once per batch. Each
-            # event becomes [last W//2 tokens | event | first W//2 tokens].
-            # Every layer gets them through attn_ctx and applies them around
-            # its attention call (see EncoderLayer.forward), because the
-            # copies must carry that layer's features.
-            pad_idx, keep_idx, cu_pad, max_pad = _circular_pad_index(
-                seq_lens, W // 2, device)
-            attn_ctx = (cu_pad, max_pad, pad_idx, keep_idx)
+            # Circular phi window in every layer (index tensors built once per batch); the per-layer
+            # roll of window_wrap is then not needed.
+            attn_ctx = ("circular", _circular_ctx(seq_lens, W // 2, device))
 
         # ---- Per-event cycle-roll (only for odd layers if window_wrap) ----
-        if self.window_wrap:
+        if self.window_wrap and not self.window_circular:
             roll_perm = _roll_perm_per_event(seq_lens, W // 2, device)
             inv_roll = torch.empty_like(roll_perm)
             inv_roll[roll_perm] = torch.arange(roll_perm.size(0), device=device)
 
         for i, layer in enumerate(self.layers):
-            if self.window_wrap and (i % 2 == 1):
+            if self.window_wrap and not self.window_circular and (i % 2 == 1):
                 x_flat = x_flat[roll_perm]
                 x_flat = layer(x_flat, attn_ctx)
                 x_flat = x_flat[inv_roll]

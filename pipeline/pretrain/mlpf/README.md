@@ -158,11 +158,14 @@ The sliding-window encoder uses flash-attn and runs on GPUs only; `--window-size
 attention over the full event, which also runs on the CPU. The window runs over the nodes
 sorted by phi, so the nodes just above phi = −π and just below +π, neighbours in space, are at the
 two ends of the sequence; `--window-wrap 1` (default) rolls the order every second layer, so they
-meet only in half of the layers. `--window-circular 1` pads each event cyclically with copies of
-its first and last W/2 nodes before every windowed attention, so the window is circular in
-every layer (no new weights; events with fewer than W + 1 nodes are not padded). It is off by
-default, which leaves the encoder output bit-identical; ported from mlpf (PR #9, J. P. García
-Amboage). Several GPUs are used through
+meet only in half of the layers. `--window-circular 1` makes the window circular in every
+layer, as the wrapped sliding-window mask of reconstruct-anything: a node attends to the nodes of
+its event within W/2 ranks around the ring. It runs on flash-attn: events with more than W nodes
+are padded cyclically with copies of their first and last W/2 nodes (mlpf PR #9, J. P. García
+Amboage), and events with at most W nodes, for which the circular window covers the whole event,
+get full attention. It agrees with the mask itself (`attention.circular_window_block_mask`, a
+flex-attention reference) to bf16 precision at every event size, costs about 15% more encoder
+time, has no new weights, and is off by default, which leaves the encoder bit-identical. Several GPUs are used through
 torchrun: every rank trains on its share of the shards, and all ranks take the same number of
 steps per epoch. `--batch-size` counts events per step and GPU.
 

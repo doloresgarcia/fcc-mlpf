@@ -81,9 +81,10 @@ class FlashVarlenSelfAttention(nn.Module):
             self.q_norm = nn.LayerNorm(self.head_dim)
             self.k_norm = nn.LayerNorm(self.head_dim)
 
-    def forward(self, x_flat, cu_seqlens, max_seqlen):
+    def forward(self, x_flat, cu_seqlens, max_seqlen, full=False):
         """`cu_seqlens`: int32 (B+1,) cumulative event lengths, on x_flat.device.
-        `max_seqlen`: python int — longest event length in the batch."""
+        `max_seqlen`: python int — longest event length in the batch.
+        `full`: attention over the whole event instead of the window (window (-1, -1))."""
         flash_attn_varlen_func = _flash_varlen()
         N, D = x_flat.shape
         H, dh = self.num_heads, self.head_dim
@@ -109,10 +110,64 @@ class FlashVarlenSelfAttention(nn.Module):
             max_seqlen_k=max_seqlen,
             dropout_p=self.dropout if self.training else 0.0,
             causal=False,
-            window_size=(self.window_left, self.window_right),
+            window_size=(-1, -1) if full else (self.window_left, self.window_right),
         )                                              # (N, H, dh)
         out = out.to(orig_dtype).reshape(N, D)
         return self.out_proj(out)
+
+    def forward_flex(self, x_flat, block_mask):
+        """Reference implementation of the circular window (reconstruct-anything's wrapped mask as a
+        flex-attention block mask, `circular_window_block_mask`), with the projections of `forward`.
+        Exact but ~4x slower per call than flash; the encoder uses the flash form (cyclic padding + full
+        attention for small events), which this reference validates. Needs torch >= 2.5."""
+        N, D = x_flat.shape
+        H, dh = self.num_heads, self.head_dim
+        Q = self.q_proj(x_flat).view(N, H, dh)
+        K = self.k_proj(x_flat).view(N, H, dh)
+        V = self.v_proj(x_flat).view(N, H, dh)
+        if self.qkv_norm:
+            Q = self.q_norm(Q)
+            K = self.k_norm(K)
+        q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in (Q, K, V))      # (1, H, N, dh)
+        out = _flex()(q, k, v, block_mask=block_mask)                      # (1, H, N, dh)
+        out = out.squeeze(0).transpose(0, 1).reshape(N, D)
+        return self.out_proj(out)
+
+
+_FLEX = None
+
+
+def _flex():
+    """flex_attention compiled once (without compilation it materialises the full score matrix)."""
+    global _FLEX
+    if _FLEX is None:
+        from torch.nn.attention.flex_attention import flex_attention
+        _FLEX = torch.compile(flex_attention, dynamic=True)
+    return _FLEX
+
+
+def circular_window_block_mask(seq_lens, half, device):
+    """Flex-attention block mask of a circular phi window over a stream of phi-sorted events.
+
+    A query attends to a key of the same event whose rank distance around the ring of the event,
+    min(|i - j|, L - |i - j|), is at most `half`. This is the wrapped sliding-window mask of
+    reconstruct-anything (components/flex/sliding_window.py, `sliding_window_mask_wrapped`), with a
+    document mask so that the events of a batch stay separate. Every node appears once, so events of
+    any size are exact: for L <= 2 * half + 1 the mask allows the whole event."""
+    from torch.nn.attention.flex_attention import create_block_mask
+    lens = torch.as_tensor(seq_lens, dtype=torch.long, device=device)
+    doc = torch.repeat_interleave(torch.arange(len(lens), device=device), lens)
+    start = torch.cumsum(lens, 0) - lens
+    pos = torch.arange(int(lens.sum()), device=device) - start[doc]
+    doc_len = lens[doc]
+
+    def mask_mod(b, h, q, k):
+        d = (pos[q] - pos[k]).abs()
+        return (doc[q] == doc[k]) & (torch.minimum(d, doc_len[q] - d) <= half)
+
+    n = int(lens.sum())
+    # _compile: evaluate the mask block by block (the eager path materialises the full n x n grid)
+    return create_block_mask(mask_mod, B=None, H=None, Q_LEN=n, KV_LEN=n, device=device, _compile=True)
 
 
 class BlockDiagonalSelfAttention(nn.Module):
