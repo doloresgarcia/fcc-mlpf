@@ -34,7 +34,7 @@ NFEAT = 11
 TYPE_TRACK = 1
 
 MODEL_DEFAULTS = dict(dim=256, n_heads=8, enc_layers=8, dec_layers=8, num_queries=320,
-                      window_size=1024, window_wrap=True, dynamic_query_source="encoder",
+                      window_size=1024, window_wrap=True, window_circular=False, dynamic_query_source="encoder",
                       track_seed_bonus=6e4, cross_attn_mode="kmeans", kmeans_value_proj=True)
 LOSS_DEFAULTS = dict(mask_bce=5.0, mask_dice=2.0, obj_bce=2.0, null_weight=0.25,
                      aux_layer_weight=1.0, track_loss_weight=3.0, dice_size_weighting="linear",
@@ -79,7 +79,8 @@ class Mask3DPF(nn.Module):
         self.window_size = c["window_size"]
         self.input_net = InputNet(in_dim=NFEAT, dim=c["dim"])
         self.encoder = Encoder(dim=c["dim"], num_heads=c["n_heads"], num_layers=c["enc_layers"],
-                               window_size=c["window_size"], window_wrap=c["window_wrap"])
+                               window_size=c["window_size"], window_wrap=c["window_wrap"],
+                               window_circular=c["window_circular"])
         self.decoder = MaskFormerDecoder(
             dim=c["dim"], num_heads=c["n_heads"], num_queries=c["num_queries"],
             num_layers=c["dec_layers"], num_classes=1,

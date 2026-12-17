@@ -155,7 +155,14 @@ and a phi-sorted sliding-window encoder of 1,024 nodes. `--num-queries` must exc
 number of targets in an event, which the startup line prints (246 in 2,000 tt̄ events).
 
 The sliding-window encoder uses flash-attn and runs on GPUs only; `--window-size 0` selects
-attention over the full event, which also runs on the CPU. Several GPUs are used through
+attention over the full event, which also runs on the CPU. The window runs over the nodes
+sorted by phi, so the nodes just above phi = −π and just below +π, neighbours in space, are at the
+two ends of the sequence; `--window-wrap 1` (default) rolls the order every second layer, so they
+meet only in half of the layers. `--window-circular 1` pads each event cyclically with copies of
+its first and last W/2 nodes before every windowed attention, so the window is circular in
+every layer (no new weights; events with fewer than W + 1 nodes are not padded). It is off by
+default, which leaves the encoder output bit-identical; ported from mlpf (PR #9, J. P. García
+Amboage). Several GPUs are used through
 torchrun: every rank trains on its share of the shards, and all ranks take the same number of
 steps per epoch. `--batch-size` counts events per step and GPU.
 

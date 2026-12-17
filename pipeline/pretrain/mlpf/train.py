@@ -122,6 +122,7 @@ def main():
     cfg = {k: getattr(args, k) for k in MODEL_DEFAULTS}
     cfg["window_size"] = cfg["window_size"] or None
     cfg["window_wrap"] = bool(cfg["window_wrap"])
+    cfg["window_circular"] = bool(cfg["window_circular"])
     cfg["kmeans_value_proj"] = bool(cfg["kmeans_value_proj"])
     if cfg["num_queries"] <= meta["kmax"]:
         raise SystemExit(f"--num-queries {cfg['num_queries']} must exceed the largest number of "
